@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Skycards Radar for Flightradar24",
+  "version": "0.6.0",
+  "description": "Highlights aircraft on Flightradar24 by their Skycards rarity, and flags aircraft types Skycards doesn't know yet. Unofficial.",
+  "minimum_chrome_version": "111",
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "action": {
+    "default_title": "Show / hide the Skycards Radar panel",
+    "default_icon": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+  },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.flightradar24.com/*",
+    "https://raw.githubusercontent.com/Skycards/Changes/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://www.flightradar24.com/*"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.flightradar24.com/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Packaged extension archives & local keys
+*.zip
+*.crx
+*.pem
+
+# Local logs & diagnostics dumps
+*.log
+diagnostics*.json
