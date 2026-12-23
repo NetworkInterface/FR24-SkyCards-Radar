@@ -44,7 +44,7 @@
   }
 
   window.addEventListener('message', e => {
-    if (e.source !== window || !e.data || e.data.__scr !== 'toPage') return;
+    if (e.source !== window || e.origin !== location.origin || !e.data || e.data.__scr !== 'toPage') return;
     const d = e.data;
     if (d.type === 'config') {
       if (d.models) {
@@ -86,6 +86,18 @@
     return true;
   }
 
+  function coordsOf(a) {
+    if (!a) return null;
+    const lat = Number(a.latitude != null ? a.latitude : a.lat);
+    const lng = Number(a.longitude != null ? a.longitude : (a.lng != null ? a.lng : a.lon));
+    return isFinite(lat) && isFinite(lng) ? { lat, lng } : null;
+  }
+
+  function wrapLng(lng) {
+    let x = ((lng + 180) % 360 + 360) % 360 - 180;
+    return x === -180 && lng > 0 ? 180 : x;
+  }
+
   function aircraftMap() {
     const s = store && store.$state;
     return (s && s.aircraftMap) || {};
@@ -105,12 +117,11 @@
         if (type) typed++;
         const c = classify(type);
         if (!c || !passes(c)) continue;
-        const lat = Number(a.latitude != null ? a.latitude : a.lat);
-        const lng = Number(a.longitude != null ? a.longitude : (a.lng != null ? a.lng : a.lon));
-        if (!isFinite(lat) || !isFinite(lng)) continue;
+        const pos = coordsOf(a);
+        if (!pos) continue;
         c.id = String(id);
-        c.lat = lat;
-        c.lng = lng;
+        c.lat = pos.lat;
+        c.lng = pos.lng;
         c.callsign = a.callsign || a.flight || '';
         c.reg = a.registration || '';
         c.from = a.from || '';
@@ -171,7 +182,6 @@
     label.style.cssText = 'position:absolute;left:34px;top:50%;transform:translateY(-50%);white-space:nowrap;' +
       'font-size:11px;line-height:14px;font-weight:600;font-variant-numeric:tabular-nums;color:#f0f0f0;' +
       'background:rgba(48,48,48,.92);padding:1px 5px 1px 4px;border-radius:2px;border-left:2px solid #fff;';
-    label.style.fontFamily = getComputedStyle(document.body).fontFamily || 'sans-serif';
     el.appendChild(label);
     layer.appendChild(el);
     return el;
@@ -207,12 +217,14 @@
       h.splice(i, 0, { ts, lat, lng });
     };
     const newest = h.length ? h[h.length - 1].ts : 0;
-    const ts = a.timestampMs || a.timestamp;
-    if (!(Number(ts) > 0)) return null;
-    if ((Number(ts) < 1e12 ? ts * 1000 : Number(ts)) !== newest) {
+    const tsNum = Number(a.timestampMs || a.timestamp);
+    if (!(tsNum > 0)) return null;
+    const tsMs = tsNum < 1e12 ? tsNum * 1000 : tsNum;
+    if (tsMs !== newest) {
       const buf = a.positionsBuffer;
       if (Array.isArray(buf)) for (const b of buf) if (b) add(b.timestamp, b.latitude, b.longitude);
-      add(ts, a.latitude != null ? a.latitude : a.lat, a.longitude != null ? a.longitude : (a.lng != null ? a.lng : a.lon));
+      const pos = coordsOf(a);
+      if (pos) add(tsMs, pos.lat, pos.lng);
       while (h.length > 40) h.shift();
     }
     return h;
@@ -229,24 +241,29 @@
       const dt = Math.min(t - last.ts, 60000) / 1000;
       const v = Number(a && a.speed) * 0.514444, trk = Number(a && a.track) * Math.PI / 180;      // knots -> m/s
       if (!(v > 0) || !isFinite(trk) || (a && a.onGround && v < 1)) return last;
-      return { lat: last.lat + v * dt * Math.cos(trk) / 111320,
-               lng: last.lng + v * dt * Math.sin(trk) / (111320 * Math.cos(last.lat * Math.PI / 180)) };
+      const cosLat = Math.max(0.01, Math.cos(last.lat * Math.PI / 180));
+      const lat = Math.max(-85, Math.min(85, last.lat + v * dt * Math.cos(trk) / 111320));
+      const lng = wrapLng(last.lng + v * dt * Math.sin(trk) / (111320 * cosLat));
+      return { lat, lng };
     }
     let i = n - 1;
     while (i > 0 && h[i - 1].ts > t) i--;
-    const p = h[i - 1], q = h[i], k = (t - p.ts) / (q.ts - p.ts);
-    return { lat: p.lat + (q.lat - p.lat) * k, lng: p.lng + (q.lng - p.lng) * k };
+    const p = h[i - 1], q = h[i];
+    const span = q.ts - p.ts;
+    const k = span > 0 ? (t - p.ts) / span : 0;
+    let dLng = q.lng - p.lng;
+    if (dLng > 180) dLng -= 360;
+    else if (dLng < -180) dLng += 360;
+    return { lat: p.lat + (q.lat - p.lat) * k, lng: wrapLng(p.lng + dLng * k) };
   }
 
-  function shownPosition(id, now) {
+  function shownPosition(id, targetTime) {
     const a = aircraftMap()[id];
     if (!a) return null;
     const h = historyOf(id, a);
-    if (h && h.length) return positionAt(h, feedClock() - delay, a);
+    if (h && h.length) return positionAt(h, targetTime != null ? targetTime : feedClock() - delay, a);
     // No timestamps on this record: fall back to its plain position.
-    const lat = Number(a.latitude != null ? a.latitude : a.lat);
-    const lng = Number(a.longitude != null ? a.longitude : (a.lng != null ? a.lng : a.lon));
-    return isFinite(lat) && isFinite(lng) ? { lat, lng } : null;
+    return coordsOf(a);
   }
 
   // ---- checking the delay against the picture
@@ -272,10 +289,13 @@
       // Go round the rings, stopping at the first one whose icon can be read
       // (or after looking at the picture three times without luck).
       const ids = [...rings.keys()];
+      if (!ids.length) return;
       let looks = 0;
       for (let i = 0; i < ids.length && looks < 3; i++) {
+        const idx = turn % ids.length;
+        turn = (idx + 1) % ids.length;
         let result = null;
-        try { result = readDelay(overlay, ids[turn++ % ids.length]); } catch (_) {}
+        try { result = readDelay(overlay, ids[idx]); } catch (_) {}
         if (result === true) break;
         if (result === false) looks++;
       }
@@ -289,17 +309,19 @@
     const clock = feedClock();
     const guess = positionAt(h, clock - delay, a);
     const mapRect = map.getDiv().getBoundingClientRect(), r = overlay.getBoundingClientRect();
+    if (!r.width || !r.height || !overlay.width || !overlay.height) return null;
     const pix = pos => { const p = overlayProj.fromLatLngToContainerPixel(new google.maps.LatLng(pos.lat, pos.lng)); return p ? { x: p.x + mapRect.left, y: p.y + mapRect.top } : null; };
+    const HALF = 100, N = HALF;                 // +-100 CSS px
     const g = guess && pix(guess);
-    if (!g || g.x < r.left + 40 || g.y < r.top + 40 || g.x > r.right - 40 || g.y > r.bottom - 40) return null;
+    // Keep the full +-HALF sample window inside the overlay so drawImage coordinates don't clip.
+    if (!g || g.x < r.left + HALF || g.y < r.top + HALF || g.x > r.right - HALF || g.y > r.bottom - HALF) return null;
     calib.tries++;
 
     // Picture of the layer around where we think the icon is, at half resolution.
-    const HALF = 100, N = HALF;                 // +-100 CSS px
     if (!probe) { probe = document.createElement('canvas'); probe.width = probe.height = N; probeCtx = probe.getContext('2d', { willReadFrequently: true }); }
-    const k = overlay.width / r.width;
+    const kx = overlay.width / r.width, ky = overlay.height / r.height;
     probeCtx.clearRect(0, 0, N, N);
-    probeCtx.drawImage(overlay, (g.x - r.left - HALF) * k, (g.y - r.top - HALF) * k, 2 * HALF * k, 2 * HALF * k, 0, 0, N, N);
+    probeCtx.drawImage(overlay, (g.x - r.left - HALF) * kx, (g.y - r.top - HALF) * ky, 2 * HALF * kx, 2 * HALF * ky, 0, 0, N, N);
     const d = probeCtx.getImageData(0, 0, N, N).data;
     let n = 0, sx = 0, sy = 0, x0 = N, x1 = -1, y0 = N, y1 = -1;
     for (let i = 0, q = 0; i < d.length; i += 4, q++) {
@@ -319,7 +341,7 @@
     for (let i = 1; i < pts.length; i++) {
       const p = pts[i - 1], q = pts[i], dx = q.x - p.x, dy = q.y - p.y, len2 = dx * dx + dy * dy;
       const secs = (q.ts - p.ts) / 1000;
-      if (len2 < 1 || Math.sqrt(len2) / secs < 6) continue;                                  // too slow on screen to tell time by
+      if (len2 < 1 || !(secs > 0) || Math.sqrt(len2) / secs < 6) continue;                                  // too slow on screen to tell time by
       const f = Math.min(1, Math.max(0, ((ix - p.x) * dx + (iy - p.y) * dy) / len2));
       const dist = Math.hypot(ix - (p.x + dx * f), iy - (p.y + dy * f));
       if (!best || dist < best.dist) best = { dist, ts: p.ts + (q.ts - p.ts) * f };
@@ -348,16 +370,21 @@
         n++;
         seen.add(m.id);
         let el = rings.get(m.id);
-        if (!el) { el = makeRing(); el.style.display = 'none'; rings.set(m.id, el); }
+        if (!el) { el = makeRing(); el.style.display = 'none'; el._vis = false; rings.set(m.id, el); }
         const color = COLORS[m.tier] || COLORS.ultra;
-        el.style.borderColor = color;
-        const label = el.firstChild;
-        if (settings.labels) {
-          label.style.display = '';
-          label.style.borderLeftColor = color;
-          label.textContent = m.type + '  ' + (m.rarity == null ? 'NEW' : m.rarity.toFixed(2));
-        } else {
-          label.style.display = 'none';
+        const labelText = settings.labels ? (m.type + '  ' + (m.rarity == null ? 'NEW' : m.rarity.toFixed(2))) : '';
+        const styleSig = color + '|' + labelText;
+        if (el._styleSig !== styleSig) {
+          el._styleSig = styleSig;
+          el.style.borderColor = color;
+          const label = el.firstChild;
+          if (labelText) {
+            label.style.display = '';
+            label.style.borderLeftColor = color;
+            label.textContent = labelText;
+          } else {
+            label.style.display = 'none';
+          }
         }
       }
     }
@@ -368,37 +395,52 @@
       if (!seen.has(id)) tracks.delete(id);
     }
     place();
-    if (rings.size && !raf) raf = requestAnimationFrame(frame);
+    if (rings.size && !raf && document.visibilityState === 'visible') raf = requestAnimationFrame(frame);
   }
 
   // Put every ring where its aircraft is shown right now.
   function place() {
-    const now = performance.now();
+    const targetTime = feedClock() - delay;
     for (const [id, el] of rings) {
-      const pos = shownPosition(id, now);
+      const pos = shownPosition(id, targetTime);
       const p = pos && toPixel(pos.lat, pos.lng);
-      if (!p) { el.style.display = 'none'; continue; }
-      el.style.display = '';
-      el.style.transform = 'translate(' + p.x.toFixed(1) + 'px,' + p.y.toFixed(1) + 'px)';
+      if (!p) {
+        if (el._vis !== false) { el.style.display = 'none'; el._vis = false; }
+        continue;
+      }
+      if (el._vis !== true) { el.style.display = ''; el._vis = true; }
+      const tx = 'translate(' + p.x.toFixed(1) + 'px,' + p.y.toFixed(1) + 'px)';
+      if (el._tx !== tx) { el.style.transform = tx; el._tx = tx; }
     }
   }
 
   let raf = 0;
   function frame() {
     raf = 0;
-    if (!layer || !rings.size) return;
+    if (!layer || !rings.size || document.visibilityState !== 'visible') return;
     place();
     raf = requestAnimationFrame(frame);
   }
   function scheduleDraw() {
-    if (!raf) raf = requestAnimationFrame(frame);
+    if (!raf && document.visibilityState === 'visible') raf = requestAnimationFrame(frame);
   }
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (rings.size) scheduleDraw();
+    if (store) scheduleCompute();
+  });
+
   function focusFlight(id) {
-    const m = matches.find(x => x.id === String(id));
+    const key = String(id);
+    const m = matches.find(x => x.id === key);
     if (!m || !map) return;
-    map.panTo({ lat: m.lat, lng: m.lng });
-    setTimeout(() => pulse(m.id), 400);
+    const pos = shownPosition(m.id) || { lat: m.lat, lng: m.lng };
+    map.panTo({ lat: pos.lat, lng: pos.lng });
+    setTimeout(() => {
+      if (!rings.has(m.id)) draw();
+      pulse(m.id);
+    }, 450);
   }
 
   function pulse(id) {
@@ -527,9 +569,10 @@
     function findIcon(px, py) {
       if (!overlay || !pctx) return null;
       const r = overlay.getBoundingClientRect();
-      const k = overlay.width / r.width;
+      if (!r.width || !r.height || !overlay.width || !overlay.height) return null;
+      const kx = overlay.width / r.width, ky = overlay.height / r.height;
       pctx.clearRect(0, 0, HALF, HALF);
-      pctx.drawImage(overlay, (px - r.left - HALF) * k, (py - r.top - HALF) * k, 2 * HALF * k, 2 * HALF * k, 0, 0, HALF, HALF);
+      pctx.drawImage(overlay, (px - r.left - HALF) * kx, (py - r.top - HALF) * ky, 2 * HALF * kx, 2 * HALF * ky, 0, 0, HALF, HALF);
       const d = pctx.getImageData(0, 0, HALF, HALF).data;
       let n = 0, sx = 0, sy = 0, any = 0, x0 = 1e9, x1 = -1, y0 = 1e9, y1 = -1;
       for (let i = 0, q = 0; i < d.length; i += 4, q++) {
@@ -565,6 +608,7 @@
         if (kind !== '2d') continue;
         const ctx = cv.getContext('2d');
         const orig = ctx.drawImage;
+        const hadOwn = Object.prototype.hasOwnProperty.call(ctx, 'drawImage');
         ctx.drawImage = function (img, a, b, c, d, e, f, g, h) {
           try {
             let dx, dy, dw, dh;
@@ -583,13 +627,13 @@
           } catch (_) {}
           return orig.apply(this, arguments);
         };
-        restore.push(() => { delete ctx.drawImage; });
+        restore.push(() => { if (hadOwn) ctx.drawImage = orig; else delete ctx.drawImage; });
       }
     } catch (e) { note(e); }
 
     // Follow the aircraft in view.
     const followed = new Map();   // id -> { first, changes: [[t, lat, lng]], shots: [[t, storeX, storeY, drawX, drawY]] }
-    const mapRect = map ? map.getDiv().getBoundingClientRect() : null;
+    let mapRect = map ? map.getDiv().getBoundingClientRect() : null;
     const t0 = performance.now();
     let frames = 0, lastShot = -1000, picked = false;
     // Choose which aircraft to look for in the picture: all of them if there are
@@ -614,6 +658,7 @@
     function tick() {
       const t = performance.now() - t0;
       frames++;
+      if (map) mapRect = map.getDiv().getBoundingClientRect();
       try {
         const am = aircraftMap();
         pick(t);
@@ -623,8 +668,9 @@
         for (const id in am) {
           const a = am[id];
           if (!a) continue;
-          const lat = Number(a.latitude != null ? a.latitude : a.lat), lng = Number(a.longitude != null ? a.longitude : a.lng);
-          if (!isFinite(lat) || !isFinite(lng)) continue;
+          const pos = coordsOf(a);
+          if (!pos) continue;
+          const { lat, lng } = pos;
           let f = followed.get(id);
           if (!f) {
             if (followed.size >= 60 || !inView(lat, lng)) continue;
@@ -669,8 +715,8 @@
     }
 
     function finish() {
-      restore.forEach(fn => { try { fn(); } catch (_) {} });
       try {
+        restore.forEach(fn => { try { fn(); } catch (_) {} });
         out.frames = frames;
         out.seconds = DURATION / 1000;
         out.drawCalls = drawCalls;
@@ -683,12 +729,13 @@
           let record = null;
           try { record = JSON.parse(JSON.stringify(am[x.id], (k, v) => typeof v === 'string' && v.length > 80 ? v.slice(0, 80) : v)); } catch (_) {}
           let marker = null;
-          try { const mk = store.$state && entryFor(store.$state.aircraftMarkers, x.id); marker = mk === undefined ? 'none' : shape(mk, 3); } catch (_) {}
+          try { const mk = store && store.$state && entryFor(store.$state.aircraftMarkers, x.id); marker = mk === undefined ? 'none' : shape(mk, 3); } catch (_) {}
           return { id: x.id, record, marker, changes: x.f.changes, shots: x.f.shots };
         });
         out.now = Date.now();
-      } catch (e) { note(e); }
-      diagRunning = false;
+      } catch (e) { note(e); } finally {
+        diagRunning = false;
+      }
       send('diag', { text: JSON.stringify(out) });
     }
 
@@ -729,6 +776,7 @@
   setInterval(() => { if (store && document.visibilityState === 'visible') scheduleCompute(); }, 3000);
 
   let layerAdded = false;
+  let overlayView = null;
 
   function attachMap(m) {
     if (map || !m || typeof m.getDiv !== 'function') return;
@@ -738,16 +786,24 @@
     layer = document.createElement('div');
     layer.dataset.skycardsRadar = 'rings';
     layer.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;';
+    layer.style.fontFamily = (document.body && getComputedStyle(document.body).fontFamily) || 'sans-serif';
     const mine = layer;
-    const ov = new google.maps.OverlayView();
+    const ov = overlayView = new google.maps.OverlayView();
     ov.onAdd = function () {
       if (layer !== mine) return;
       const panes = this.getPanes();
-      (panes.floatPane || panes.overlayMouseTarget || panes.overlayLayer).appendChild(mine);
+      const target = panes && (panes.floatPane || panes.overlayMouseTarget || panes.overlayLayer);
+      if (!target) return;
+      target.appendChild(mine);
       layerAdded = true;
     };
     ov.onRemove = function () { if (layer === mine) overlayProj = null; mine.remove(); };
-    ov.draw = function () { if (layer !== mine) return; overlayProj = this.getProjection(); place(); scheduleDraw(); };
+    ov.draw = function () {
+      if (layer !== mine) return;
+      overlayProj = this.getProjection();
+      if (!rings.size && matches.length) draw();
+      else { place(); scheduleDraw(); }
+    };
     ov.setMap(m);
     m.addListener('idle', scheduleCompute);
     m.addListener('bounds_changed', () => { lastMoved = performance.now(); });
@@ -778,6 +834,9 @@
   setInterval(() => {
     if (!map || !layer || !layerAdded || layer.isConnected) return;
     console.log(TAG, 'map was rebuilt, re-attaching');
+    try { if (overlayView) overlayView.setMap(null); } catch (_) {}
+    overlayView = null;
+    layerAdded = false;
     map = null; layer = null; overlayProj = null;
     rings.clear();
     tracks.clear();

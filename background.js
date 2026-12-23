@@ -6,6 +6,7 @@ const DATA_URL = 'https://raw.githubusercontent.com/Skycards/Changes/main/models
 // Shrink the community models.json to what the extension needs:
 // rows: { TYPE: [name, manufacturer, rareness (x100), category, military 0/1] }
 function compact(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('Invalid aircraft data format');
   const rows = {};
   for (const r of raw.rows || []) {
     if (!r || !r.id) continue;
@@ -22,9 +23,12 @@ function compact(raw) {
 }
 
 async function getModels() {
-  const { models } = await chrome.storage.local.get('models');
-  if (models && models.rows && Object.keys(models.rows).length) return models;
+  try {
+    const { models } = await chrome.storage.local.get('models');
+    if (models && models.rows && Object.keys(models.rows).length) return models;
+  } catch (_) {}
   const res = await fetch(chrome.runtime.getURL('data/models.json'));
+  if (!res.ok) throw new Error('Bundled data failed (HTTP ' + res.status + ')');
   return res.json();
 }
 
@@ -44,8 +48,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = sender.tab && sender.tab.id;
     if (tabId != null) {
       const n = Number(msg.count) || 0;
-      chrome.action.setBadgeBackgroundColor({ tabId, color: '#b45309' });
-      chrome.action.setBadgeText({ tabId, text: n ? (n > 999 ? '999+' : String(n)) : '' });
+      const noop = () => {};
+      Promise.resolve(chrome.action.setBadgeBackgroundColor({ tabId, color: '#b45309' })).catch(noop);
+      if (chrome.action.setBadgeTextColor) {
+        Promise.resolve(chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' })).catch(noop);
+      }
+      Promise.resolve(chrome.action.setBadgeText({ tabId, text: n ? (n > 999 ? '999+' : String(n)) : '' })).catch(noop);
     }
     return false;
   }

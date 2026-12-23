@@ -12,7 +12,8 @@ your FR24 filters, or your account.
 1. Unzip this folder somewhere permanent.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and pick the folder.
-4. Open https://www.flightradar24.com/. The panel appears top right.
+4. Open https://www.flightradar24.com/. The panel docks into FR24's left-side
+   widget stack (or floats top left if widgets are hidden).
 5. In FR24's map settings, turn on **Aircraft labels** and tick **Type**, then
    reload. Without this FR24 doesn't send aircraft types and nothing can match.
 
@@ -71,5 +72,5 @@ to three moving aircraft in view, then press it again to copy the result.
   instance). If FR24 changes its site, `page.js` (`findStore`, `hookMaps`) is
   the place to fix.
 - Codes on Skycards' own ignore list (ground vehicles, non-ICAO codes) are also
-  missing from the Airpedia. They are left out of "Unknown types" unless you
-  tick "include codes on Skycards' ignore list".
+  missing from the Airpedia. They are left out of "Not in Airpedia" unless you
+  tick "Include Skycards' ignored codes".

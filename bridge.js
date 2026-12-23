@@ -157,17 +157,27 @@
   }
 
   window.addEventListener('message', e => {
-    if (e.source !== window || !e.data || e.data.__scr !== 'toBridge') return;
+    if (e.source !== window || e.origin !== location.origin || !e.data || e.data.__scr !== 'toBridge') return;
     const d = e.data;
     if (d.type === 'ready') {
       pushConfig(true);
     } else if (d.type === 'diag') {
+      clearInterval(diagTimer);
+      diagTimer = null;
       diagText = typeof d.text === 'string' ? d.text : '';
       diagBusy = false;
       renderDiag();
     } else if (d.type === 'state') {
-      status = d.status || status;
-      matches = Array.isArray(d.matches) ? d.matches : [];
+      if (d.status && typeof d.status === 'object') {
+        status = {
+          store: !!d.status.store,
+          map: !!d.status.map,
+          total: Number(d.status.total) || 0,
+          typed: Number(d.status.typed) || 0,
+          count: Number(d.status.count) || 0,
+        };
+      }
+      matches = Array.isArray(d.matches) ? d.matches.filter(m => m && typeof m === 'object' && m.id && m.type) : [];
       checkNew();
       renderState();
     }
@@ -186,14 +196,19 @@
     if (area !== 'local' || !changes.settings || !settings) return;
     const incoming = JSON.stringify(changes.settings.newValue || {});
     if (incoming === lastSaved || incoming === JSON.stringify(settings)) return;
+    clearTimeout(saveTimer);
     adopt(changes.settings.newValue);
     primed = false;
     pushConfig(false);
-    if (host) { host.remove(); root = host = wrap = null; ui = {}; lastSig = ''; buildPanel(); }
+    syncControls();
+    renderOpen();
+    renderCopy();
+    lastSig = '';
+    renderState();
   });
 
   chrome.storage.local.get('settings', res => {
-    adopt(res.settings);
+    adopt(chrome.runtime.lastError ? null : (res && res.settings));
     pushConfig(true);
     whenBody(buildPanel);
   });
@@ -222,7 +237,7 @@
   let lastBadge = -1;
 
   function checkNew() {
-    if (!status.store) return;
+    if (!status.store || !settings) return;
     const fresh = [];
     for (const m of matches) {
       if (!seen.has(m.id)) { seen.add(m.id); fresh.push(m.id); }
@@ -244,17 +259,21 @@
   function beep() {
     try {
       audio = audio || new AudioContext();
-      const t = audio.currentTime;
-      [880, 1320].forEach((freq, i) => {
-        const osc = audio.createOscillator(), gain = audio.createGain();
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.0001, t + i * 0.13);
-        gain.gain.exponentialRampToValueAtTime(0.12, t + i * 0.13 + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.13 + 0.12);
-        osc.connect(gain).connect(audio.destination);
-        osc.start(t + i * 0.13);
-        osc.stop(t + i * 0.13 + 0.13);
-      });
+      const play = () => {
+        const t = audio.currentTime;
+        [880, 1320].forEach((freq, i) => {
+          const osc = audio.createOscillator(), gain = audio.createGain();
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(0.0001, t + i * 0.13);
+          gain.gain.exponentialRampToValueAtTime(0.12, t + i * 0.13 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.13 + 0.12);
+          osc.connect(gain).connect(audio.destination);
+          osc.start(t + i * 0.13);
+          osc.stop(t + i * 0.13 + 0.13);
+        });
+      };
+      if (audio.state === 'suspended') audio.resume().then(play).catch(() => {});
+      else play();
     } catch (_) { /* browser blocks sound until the page has been clicked */ }
   }
 
@@ -301,12 +320,12 @@
     const have = settings.hideCaught ? new Set(parseCodes(settings.caught)) : new Set();
     const min = (Number(settings.minRarity) || 0) * 100;
     return Object.entries(models.rows || {})
-      .filter(([code, m]) => settings.tiers[m[3]] !== false && m[2] >= min && (!settings.militaryOnly || m[4]) && !have.has(code))
+      .filter(([code, m]) => settings.tiers[m[3] || 'common'] !== false && m[2] >= min && (!settings.militaryOnly || m[4]) && !have.has(code))
       .sort((a, b) => b[1][2] - a[1][2])
       .map(([code]) => code);
   }
 
-  let copyPart = 0;
+  let copyPart = 0, copyTimer = null;
   function renderCopy() {
     if (!ui.copy) return;
     const n = filterCodes().length;
@@ -320,13 +339,16 @@
 
   function copyCodes() {
     const codes = filterCodes();
+    if (!codes.length) return;
     const parts = Math.max(1, Math.ceil(codes.length / CODES_PER_COPY));
     const chunk = codes.slice(copyPart * CODES_PER_COPY, (copyPart + 1) * CODES_PER_COPY);
+    if (!chunk.length) return;
+    clearTimeout(copyTimer);
     navigator.clipboard.writeText(chunk.join(',')).then(() => {
       ui.copy.textContent = 'Copied ' + chunk.length + ' codes';
       copyPart = (copyPart + 1) % parts;
-      setTimeout(renderCopy, 1400);
-    }, () => { ui.copy.textContent = 'Couldn’t copy. Click the page and try again'; setTimeout(renderCopy, 2000); });
+      copyTimer = setTimeout(renderCopy, 1400);
+    }, () => { ui.copy.textContent = 'Couldn’t copy. Click the page and try again'; copyTimer = setTimeout(renderCopy, 2000); });
   }
 
   // ---------------------------------------------------------------- building blocks
@@ -364,6 +386,7 @@
 
   // Dark or light text, whichever reads on the given background.
   function inkOn(hex) {
+    if (typeof hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(hex)) return '#ffffff';
     const n = parseInt(hex.slice(1), 16);
     const lum = (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
     return lum > 0.5 ? '#262626' : '#ffffff';
@@ -416,9 +439,13 @@
     ui.note = h('div', { class: 'note', hidden: '' });
 
     // Filters view
-    const min = h('input', { type: 'number', min: '0', max: '25', step: '0.5', 'aria-label': 'Minimum rarity' });
+    const min = ui.min = h('input', { type: 'number', min: '0', max: '25', step: '0.5', 'aria-label': 'Minimum rarity' });
     min.value = settings.minRarity;
-    min.addEventListener('input', () => { settings.minRarity = Math.max(0, parseFloat(min.value) || 0); save(); });
+    min.addEventListener('input', () => {
+      const v = parseFloat(min.value);
+      settings.minRarity = isFinite(v) ? Math.max(0, v) : 0;
+      save();
+    });
 
     ui.caught = h('textarea', { placeholder: 'B738 A320 C172', spellcheck: 'false', 'aria-label': 'Types I already have' });
     ui.caught.value = settings.caught || '';
@@ -433,10 +460,11 @@
     ui.diag = h('button', { class: 'link', onclick: diagClick,
       title: 'Records for 15 seconds how Flightradar24 moves aircraft on this page, to help fix rings that drift. Nothing is sent anywhere; you copy the result yourself.' });
 
+    ui.tierRows = TIERS.map(t => toggleRow(() => settings.tiers[t.key] !== false, v => { settings.tiers[t.key] = v; }, t.label, { color: t.color, range: t.range }));
     ui.filters = h('div', { class: 'view' },
       h('div', { class: 'card' }, settingRow('enabled', 'Highlight on map')),
       h('div', { class: 'card' },
-        ...TIERS.map(t => toggleRow(() => settings.tiers[t.key] !== false, v => { settings.tiers[t.key] = v; }, t.label, { color: t.color, range: t.range })),
+        ...ui.tierRows,
         settingRow('unknown', 'Not in Airpedia', { color: UNKNOWN_COLOR }),
         settingRow('unknownIgnored', 'Include Skycards’ ignored codes', { sub: true })),
       h('div', { class: 'card' },
@@ -469,6 +497,16 @@
     setTimeout(renderState, 12000); // surface the "can't find FR24 data" notice if needed
   }
 
+  function syncControls() {
+    if (!wrap) return;
+    if (ui.tierRows) ui.tierRows.forEach(r => r.sync());
+    ['enabled', 'unknown', 'unknownIgnored', 'militaryOnly', 'hideCaught', 'labels', 'alertSound'].forEach(k => {
+      if (ui['row_' + k]) ui['row_' + k].sync();
+    });
+    if (ui.min && root.activeElement !== ui.min) ui.min.value = settings.minRarity;
+    if (ui.caught && root.activeElement !== ui.caught) ui.caught.value = settings.caught || '';
+  }
+
   function renderOpen() {
     if (!wrap) return;
     wrap.classList.toggle('closed', !settings.open);
@@ -495,10 +533,11 @@
   }
 
   function updateData() {
-    if (!alive()) return;
+    if (!alive() || !ui.update || !ui.dataInfo) return;
     ui.update.disabled = true;
     ui.update.textContent = 'Updating';
     chrome.runtime.sendMessage({ type: 'updateModels' }, resp => {
+      if (!ui.update || !ui.dataInfo) return;
       ui.update.disabled = false;
       ui.update.textContent = 'Update aircraft data';
       if (chrome.runtime.lastError || !resp || !resp.ok) {
@@ -529,7 +568,7 @@
   function renderState() {
     if (!wrap) return;
     const text = notice();
-    const sig = text + '|' + settings.enabled + '|' + status.count + '|' + matches.map(m => m.id + m.type).join(',');
+    const sig = text + '|' + settings.enabled + '|' + status.count + '|' + matches.map(m => m.id + ':' + m.type + ':' + (m.callsign || m.reg || '')).join(',');
     if (sig === lastSig) return;   // nothing changed: leave the list alone so clicks and scrolling aren't disturbed
     lastSig = sig;
 
@@ -577,7 +616,12 @@
         cycle.set(type, i + 1);
         toPage('focus', { id: list[i].id });
       });
-      card.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target === card) card.click(); });
+      card.addEventListener('keydown', e => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === card) {
+          e.preventDefault();
+          card.click();
+        }
+      });
       frag.append(card);
     }
     if (!matches.length) {
@@ -594,7 +638,7 @@
     if (!have.includes(type)) have.push(type);
     settings.caught = have.join(' ');
     settings.hideCaught = true;
-    ui.caught.value = settings.caught;
+    if (ui.caught) ui.caught.value = settings.caught;
     save();
     renderOpen();
   }
@@ -604,12 +648,17 @@
   // Flightradar24's left-side widgets, found by their titles.
   let titleEls = [], titlesScanned = 0;
   function fr24Titles() {
-    // The page scan is the costly part: once the widgets are found, repeat it at most every 5 seconds.
-    if (!titleEls.length || Date.now() - titlesScanned > 5000 || titleEls.some(el => !el.isConnected)) {
-      titlesScanned = Date.now();
+    // The page scan is the costly part: throttle both populated (5 s) and empty (2 s) scans.
+    const now = Date.now();
+    const disconnected = titleEls.length && titleEls.some(el => !el.isConnected);
+    const stale = titleEls.length ? (now - titlesScanned > 5000 || (disconnected && now - titlesScanned > 500)) : (now - titlesScanned > 2000);
+    if (stale) {
+      titlesScanned = now;
       titleEls = [];
       for (const el of document.querySelectorAll('span, div, h2, h3, h4, p, button')) {
-        if (el.childElementCount || !FR24_WIDGET_TITLES.includes(el.textContent.trim())) continue;
+        if (el.childElementCount) continue;
+        const txt = el.textContent;
+        if (!txt || txt.length > 32 || !FR24_WIDGET_TITLES.includes(txt.trim())) continue;
         const r = el.getBoundingClientRect();
         if (r.width && r.left < 400) titleEls.push(el);
       }
@@ -632,7 +681,7 @@
       if (!widgets.includes(w)) widgets.push(w);
     }
     if (widgets.length < 2 || widgets.some(w => w.offsetWidth < 240 || w.offsetWidth > 420)) return null;
-    widgets.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+    widgets.sort((a, b) => a === b ? 0 : (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
     return { container, widgets };
   }
 
@@ -722,12 +771,15 @@
       wrap.classList.add('docked');
       wrap.style.left = wrap.style.top = wrap.style.width = '';
       wrap.style.setProperty('--max', '300px');
-      // Same spacing as FR24 leaves between its own widgets.
+      if (host.style.display !== 'block') host.style.display = 'block';
+      if (host.style.pointerEvents !== 'auto') host.style.pointerEvents = 'auto';
+      // Same spacing as FR24 leaves between its own widgets, without resetting margin each tick.
       const a = col.widgets[0].getBoundingClientRect(), b = col.widgets[1].getBoundingClientRect();
       const want = Math.max(0, Math.min(24, b.top - a.bottom));
-      host.style.cssText = 'display:block;pointer-events:auto;margin-top:0';
-      const have = host.getBoundingClientRect().top - last.getBoundingClientRect().bottom;
-      if (want - have > 0.5) host.style.marginTop = (want - have) + 'px';
+      const curMargin = parseFloat(host.style.marginTop) || 0;
+      const naturalGap = host.getBoundingClientRect().top - last.getBoundingClientRect().bottom - curMargin;
+      const need = Math.max(0, want - naturalGap);
+      if (Math.abs(need - curMargin) > 0.5) host.style.marginTop = need + 'px';
       return;
     }
     const s = fr24Stack();
@@ -752,16 +804,23 @@
         if (!moved && Math.abs(ev.clientX - e.clientX) + Math.abs(ev.clientY - e.clientY) < 4) return;
         moved = true;
         ev.preventDefault();
-        settings.pos = { x: ev.clientX - dx, y: ev.clientY - dy };
+        settings.pos = {
+          x: Math.min(Math.max(0, ev.clientX - dx), Math.max(0, window.innerWidth - 60)),
+          y: Math.min(Math.max(0, ev.clientY - dy), Math.max(0, window.innerHeight - 40)),
+        };
         dock();
       };
       const up = () => {
         window.removeEventListener('pointermove', move, true);
         window.removeEventListener('pointerup', up, true);
+        window.removeEventListener('pointercancel', up, true);
+        window.removeEventListener('blur', up, true);
         if (moved) save();
       };
       window.addEventListener('pointermove', move, true);
       window.addEventListener('pointerup', up, true);
+      window.addEventListener('pointercancel', up, true);
+      window.addEventListener('blur', up, true);
     });
   }
 })();
