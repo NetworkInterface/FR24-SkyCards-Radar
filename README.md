@@ -69,8 +69,7 @@ to three moving aircraft in view, then press it again to copy the result.
 
 - It highlights matches; it does not hide the other aircraft from FR24's map.
 - It depends on FR24's page internals (its aircraft store and Google Maps
-  instance). If FR24 changes its site, `page.js` (`findStore`, `hookMaps`) is
-  the place to fix.
+  instance).
 - Codes on Skycards' own ignore list (ground vehicles, non-ICAO codes) are also
   missing from the Airpedia. They are left out of "Not in Airpedia" unless you
   tick "Include Skycards' ignored codes".
